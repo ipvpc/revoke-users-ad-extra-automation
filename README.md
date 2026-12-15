@@ -115,12 +115,16 @@ The script signs in to Graph with a certificate instead of a password. Create th
 ```powershell
 $cert = New-SelfSignedCertificate -Subject 'CN=EntraAdDisableSync' `
     -CertStoreLocation Cert:\LocalMachine\My `
-    -KeyExportPolicy NonExportable -KeySpec Signature -KeyLength 2048 `
+    -KeyExportPolicy NonExportable `
+    -KeyLength 2048 `
     -Provider 'Microsoft Software Key Storage Provider' `
     -NotAfter (Get-Date).AddYears(2)
 
-$cert.Thumbprint                                   # <Thumbprint> - write this down
-Export-Certificate -Cert $cert -FilePath C:\Temp\EntraAdDisableSync.cer   # public key only, for step 3
+$cert.Thumbprint
+
+New-Item -ItemType Directory -Path C:\Temp -Force | Out-Null
+Export-Certificate -Cert $cert -FilePath C:\Temp\EntraAdDisableSync.cer
+# public key only, for step 3
 ```
 
 > If your organisation has an internal CA, you can use a CA-issued certificate instead. It must be in `LocalMachine\My` and have a private key.
@@ -146,10 +150,10 @@ The script needs to know which app's actions should count. Pick one of these met
 - **Find it in the audit log:** in the Entra admin center go to **Monitoring & health → Audit logs**, filter by **Activity = Disable account**, and open a recent event the SOAR created. **Initiated by (actor) → App ID** is your `<SoarAppId>`.
 - **Find it with PowerShell** (as an admin):
   ```powershell
-  Connect-MgGraph -Scopes AuditLog.Read.All
-  Get-MgAuditLogDirectoryAudit -Filter "activityDisplayName eq 'Disable account'" -Top 50 |
-    Select ActivityDateTime, Result, @{n='App';e={$_.InitiatedBy.App.DisplayName}}, @{n='AppId';e={$_.InitiatedBy.App.AppId}},
-           @{n='Target';e={$_.TargetResources[0].UserPrincipalName}} | Format-Table -Auto
+Get-MgAuditLogDirectoryAudit -Filter "activityDisplayName eq 'Disable account' and initiatedBy/app/displayName eq 'Google SecOps'" -Top 50 |
+  Select ActivityDateTime, Result, @{n='App';e={$_.InitiatedBy.App.DisplayName}}, @{n='AppId';e={$_.InitiatedBy.App.AppId}},
+         @{n='Target';e={$_.TargetResources[0].UserPrincipalName}} | Format-Table -Auto
+
   ```
 
 You can pass more than one app to `-InitiatorApp`, using IDs or display names. IDs are safer because display names can be changed.
