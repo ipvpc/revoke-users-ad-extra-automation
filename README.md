@@ -14,9 +14,9 @@ It runs every few minutes as a scheduled task on a domain-joined Windows server.
    - [Step 2 – Create the certificate](#step-2--create-the-certificate)
    - [Step 3 – Create the Entra app registration](#step-3--create-the-entra-app-registration)
    - [Step 3b – Find the SOAR's app ID](#step-3b--find-the-soars-app-id)
-   - [Step 4 – Create the gMSA service account](#step-4--create-the-gmsa-service-account)
+   - [Step 4 – Prepare the azuresync service account](#step-4--prepare-the-azuresync-service-account)
    - [Step 5 – Delegate AD permissions](#step-5--delegate-ad-permissions)
-   - [Step 5b – (Optional) Allow the gMSA to start a delta sync](#step-5b--optional-allow-the-gmsa-to-start-a-delta-sync)
+   - [Step 5b – (Optional) Allow azuresync to start a delta sync](#step-5b--optional-allow-azuresync-to-start-a-delta-sync)
    - [Step 6 – Copy the scripts and grant folder/key access](#step-6--copy-the-scripts-and-grant-folderkey-access)
 4. [Running it](#running-it)
    - [Step 7 – Manual test run](#step-7--manual-test-run)
@@ -66,7 +66,8 @@ With **one-way AD → Entra sync** (Entra Connect), AD is the source of authorit
 | You need | Notes |
 |---|---|
 | Domain-joined Windows Server 2016 or later | This is where the task runs. It needs to reach a domain controller. |
-| Domain Admin, or rights to create a gMSA and delegate OU permissions | Steps 4–5 |
+| Domain Admin, or rights to delegate OU permissions | Steps 4–5 |
+| The password of the existing `azuresync` domain account | Steps 4 and 8 |
 | Entra role: **Application Administrator** or **Cloud Application Administrator**, plus **Privileged Role Administrator** or **Global Administrator** for admin consent | Step 3 |
 | Outbound HTTPS from the server to `login.microsoftonline.com` and `graph.microsoft.com` | Allow these through your proxy/firewall |
 | A test user that exists in both Entra ID and AD | Step 7 |
@@ -79,7 +80,7 @@ In the examples below, replace these values with your own:
 |---|---|
 | `CONTOSO` / `contoso.com` | your AD domain |
 | `SYNCSRV01` | the server that runs the task |
-| `svc-entrasync` | gMSA name |
+| `azuresync` | existing domain service account that runs the task |
 | `OU=Staff,DC=contoso,DC=com` | OU(s) containing the users to manage |
 | `<TenantId>` / `<ClientId>` / `<Thumbprint>` | values you collect in steps 2–3 |
 | `<SoarAppId>` | the SOAR app registration's Application (client) ID (step 3b) |
@@ -110,7 +111,7 @@ Import-Module ActiveDirectory, Microsoft.Graph.Authentication   # should return 
 ```
 
 ### Step 2 – Create the certificate
-The script signs in to Graph with a certificate instead of a password. Create the certificate in the **machine** store so the gMSA can use it:
+The script signs in to Graph with a certificate instead of a password. Create the certificate in the **machine** store so `azuresync` can use it:
 
 ```powershell
 $cert = New-SelfSignedCertificate -Subject 'CN=EntraAdDisableSync' `
@@ -158,51 +159,43 @@ Get-MgAuditLogDirectoryAudit -Filter "activityDisplayName eq 'Disable account' a
 
 You can pass more than one app to `-InitiatorApp`, using IDs or display names. IDs are safer because display names can be changed.
 
-### Step 4 – Create the gMSA service account
-A group Managed Service Account (gMSA) has a password that AD rotates automatically. Run this on a machine with the AD module, as a Domain Admin:
+### Step 4 – Prepare the azuresync service account
+The task runs as the existing domain account `CONTOSO\azuresync`.
 
-```powershell
-# One-time per forest: skip if a KDS root key already exists (Get-KdsRootKey)
-Add-KdsRootKey -EffectiveTime ((Get-Date).AddHours(-10))   # takes effect immediately in a lab; in production omit -EffectiveTime and wait 10h
+1. **Check its group memberships.** It should be a plain domain user, **not** a member of Domain Admins or other privileged groups. Step 5 grants exactly the rights it needs.
+   ```powershell
+   Get-ADPrincipalGroupMembership azuresync | Select-Object Name
+   ```
+2. **Give it the Log on as a batch job right** on SYNCSRV01:
+   `secpol.msc` → **Local Policies → User Rights Assignment → Log on as a batch job** → add `CONTOSO\azuresync`.
+   If this right is set by Group Policy, add the account there instead.
+3. **Decide how you'll handle its password.** Windows stores the password with the scheduled task. If the password changes or expires, the task stops running (result `0x8007052E` / *logon failure*). Pick one:
+   - Exclude the account from password expiry with a fine-grained password policy, and rotate it on a schedule. **After each rotation, re-run step 8.**
+   - Or set **Password never expires** (`Set-ADUser azuresync -PasswordNeverExpires $true`) if your policy allows it.
 
-New-ADServiceAccount -Name svc-entrasync `
-    -DNSHostName svc-entrasync.contoso.com `
-    -PrincipalsAllowedToRetrieveManagedPassword 'SYNCSRV01$'
-```
-
-Then on **SYNCSRV01**:
-
-```powershell
-# A server added to PrincipalsAllowed... may need a reboot (or klist purge -li 0x3e7) before this works
-Install-ADServiceAccount -Identity svc-entrasync
-Test-ADServiceAccount   -Identity svc-entrasync     # must return True
-```
-
-Give the gMSA the **Log on as a batch job** right on SYNCSRV01:
-`secpol.msc` → **Local Policies → User Rights Assignment → Log on as a batch job** → add `CONTOSO\svc-entrasync$`.
-If this right is set by Group Policy, add the gMSA there instead.
+> **If `azuresync` is also the Entra Connect AD DS connector account** (check in Synchronization Service Manager → Connectors → your AD connector → Properties → Connect to Active Directory Forest), changing its password also requires updating it in Entra Connect. It also probably has broader AD rights than this task needs. A separate account for this task is cleaner, but reusing it works.
 
 ### Step 5 – Delegate AD permissions
-Grant the gMSA only the rights it needs, on each OU you want it to manage. Run this as a Domain Admin:
+Grant `azuresync` only the rights it needs, on each OU you want it to manage. Run this as a Domain Admin:
 
 ```powershell
 $ou   = 'OU=Staff,DC=contoso,DC=com'
-$gmsa = 'CONTOSO\svc-entrasync$'
+$acct = 'CONTOSO\azuresync'
 
-dsacls $ou /I:S /G "${gmsa}:RP;;user"                     # read user objects (normally already granted by Authenticated Users)
-dsacls $ou /I:S /G "${gmsa}:WP;userAccountControl;user"   # disable account
-dsacls $ou /I:S /G "${gmsa}:CA;Reset Password;user"       # only if using -ResetPassword
-dsacls $ou /I:S /G "${gmsa}:WP;description;user"          # only if using -StampDescription
+dsacls $ou /I:S /G "${acct}:RP;;user"                     # read user objects (normally already granted by Authenticated Users)
+dsacls $ou /I:S /G "${acct}:WP;userAccountControl;user"   # disable account
+dsacls $ou /I:S /G "${acct}:CA;Reset Password;user"       # only if using -ResetPassword
+dsacls $ou /I:S /G "${acct}:WP;description;user"          # only if using -StampDescription
 ```
 
-> **Admin accounts:** members of protected groups (Domain Admins and similar) get their permissions reset by AdminSDHolder, so the gMSA **can't** disable them. This is intentional. Handle those accounts manually.
+> **Admin accounts:** members of protected groups (Domain Admins and similar) get their permissions reset by AdminSDHolder, so `azuresync` **can't** disable them. This is intentional. Handle those accounts manually.
 
-### Step 5b – (Optional) Allow the gMSA to start a delta sync
+### Step 5b – (Optional) Allow azuresync to start a delta sync
 Do this only if you plan to use `-TriggerDeltaSync`. Without it, Entra picks up the AD disable on the next scheduled sync (30 min by default). On **AADCONNECT01**:
 
 ```powershell
-Add-LocalGroupMember -Group ADSyncOperators -Member 'CONTOSO\svc-entrasync$'
-Add-LocalGroupMember -Group 'Remote Management Users' -Member 'CONTOSO\svc-entrasync$'   # only if the task runs on a different server
+Add-LocalGroupMember -Group ADSyncOperators -Member 'CONTOSO\azuresync'
+Add-LocalGroupMember -Group 'Remote Management Users' -Member 'CONTOSO\azuresync'   # only if the task runs on a different server
 ```
 Then pass `-TriggerDeltaSync -SyncServer AADCONNECT01`. If the task runs on the Entra Connect server itself, leave out `-SyncServer`.
 
@@ -215,25 +208,25 @@ New-Item $dest -ItemType Directory -Force | Out-Null
 Copy-Item .\Sync-EntraDisabledToAD.ps1, .\Install-ScheduledTask.ps1 $dest
 Get-ChildItem $dest | Unblock-File
 
-# State/log folder: the gMSA needs Modify access
+# State/log folder: azuresync needs Modify access
 $data = "$env:ProgramData\EntraAdDisableSync"
 New-Item $data -ItemType Directory -Force | Out-Null
-icacls $data /grant 'CONTOSO\svc-entrasync$:(OI)(CI)M'
+icacls $data /grant 'CONTOSO\azuresync:(OI)(CI)M'
 
-# Let the gMSA read the certificate private key
+# Let azuresync read the certificate private key
 $cert = Get-Item "Cert:\LocalMachine\My\<Thumbprint>"
 $key  = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
-icacls "$env:ProgramData\Microsoft\Crypto\Keys\$($key.Key.UniqueName)" /grant 'CONTOSO\svc-entrasync$:R'
+icacls "$env:ProgramData\Microsoft\Crypto\Keys\$($key.Key.UniqueName)" /grant 'CONTOSO\azuresync:R'
 ```
 
-> GUI alternative for the key: `certlm.msc` → **Personal → Certificates** → right-click **EntraAdDisableSync** → **All Tasks → Manage Private Keys** → add `svc-entrasync$` with **Read**.
+> GUI alternative for the key: `certlm.msc` → **Personal → Certificates** → right-click **EntraAdDisableSync** → **All Tasks → Manage Private Keys** → add `CONTOSO\azuresync` with **Read**.
 
 ---
 
 ## Running it
 
 ### Step 7 – Manual test run
-Run the test as **yourself** (elevated pwsh) and point it at a **test** state folder, so the real state folder stays clean for the gMSA.
+Run the test as **yourself** (elevated pwsh) and point it at a **test** state folder, so the real state folder stays clean for `azuresync`.
 
 ```powershell
 cd "$env:ProgramFiles\EntraAdDisableSync"
@@ -271,12 +264,12 @@ Get-ADUser <testSamAccountName> -Properties Description | Select-Object Enabled,
 Once this works, re-enable the test user in AD, then delete `C:\Temp\EntraAdDisableSync-test`.
 
 ### Step 8 – Schedule it
-Register the task to run every 5 minutes as the gMSA:
+Register the task to run every 5 minutes as `azuresync`. You'll be prompted for its password:
 
 ```powershell
 cd "$env:ProgramFiles\EntraAdDisableSync"
 .\Install-ScheduledTask.ps1 `
-    -GmsaAccount 'CONTOSO\svc-entrasync$' `
+    -ServiceAccount 'CONTOSO\azuresync' `
     -TenantId '<TenantId>' -ClientId '<ClientId>' -CertificateThumbprint '<Thumbprint>' `
     -IntervalMinutes 5 `
     -ExtraArguments "-InitiatorApp '<SoarAppId>' -ResetPassword -StampDescription -IncludeSearchBase 'OU=Staff,DC=contoso,DC=com' -ExcludeGroup 'NoAutoDisable' -TriggerDeltaSync -SyncServer AADCONNECT01"
@@ -284,7 +277,8 @@ cd "$env:ProgramFiles\EntraAdDisableSync"
 
 - Leave out `-ResetPassword`, `-StampDescription` or `-TriggerDeltaSync -SyncServer ...` if you don't want them.
 - `-ExcludeGroup` must name an existing AD group. Create one, for example `NoAutoDisable`, and add break-glass or service accounts to it.
-- The task's first run as the gMSA creates the production baseline. The task disables accounts starting from the second run.
+- **Re-run this command whenever the `azuresync` password changes.**
+- The task's first run as `azuresync` creates the production baseline. The task disables accounts starting from the second run.
 
 ### Step 9 – Verify it is working
 ```powershell
@@ -338,12 +332,12 @@ Then repeat step 7c with the test user and confirm the AD account is disabled wi
 
 | Symptom | Fix |
 |---|---|
-| `LastTaskResult` is `0x1` with no log file | The gMSA can't write to `%ProgramData%\EntraAdDisableSync` (step 6), or lacks **Log on as a batch job** (step 4) |
-| Task won't start: *"The user name or password is incorrect"* | `Test-ADServiceAccount svc-entrasync` must return `True` on the server (step 4) |
-| `AADSTS700027` / `AADSTS700016` / certificate errors | Wrong thumbprint or client ID, the `.cer` wasn't uploaded to the app, or the gMSA can't read the private key (step 6) |
+| `LastTaskResult` is `0x1` with no log file | `azuresync` can't write to `%ProgramData%\EntraAdDisableSync` (step 6), or lacks **Log on as a batch job** (step 4) |
+| Task won't start: *"The user name or password is incorrect"* / `0x8007052E` | The `azuresync` password changed or expired, or the account is locked. Re-run step 8 with the current password. |
+| `AADSTS700027` / `AADSTS700016` / certificate errors | Wrong thumbprint or client ID, the `.cer` wasn't uploaded to the app, or `azuresync` can't read the private key (step 6) |
 | `Authorization_RequestDenied` / `403` from Graph | `User.Read.All` or `AuditLog.Read.All` is missing, or it's a **delegated** permission instead of **application**, or admin consent wasn't granted (step 3). Reading audit logs also needs an Entra ID P1/P2 license in the tenant. |
 | `0 disable attempt(s)` even though the SOAR acted | `-InitiatorApp` doesn't match the event's **Initiated by → App ID** (step 3b), or the SOAR uses a different activity. Add it with `-TriggerActivity`. |
-| `Delta sync trigger failed` | The gMSA isn't in `ADSyncOperators` or can't use PowerShell remoting on the sync server (step 5b). The account is still disabled in AD. |
+| `Delta sync trigger failed` | `azuresync` isn't in `ADSyncOperators` or can't use PowerShell remoting on the sync server (step 5b). The account is still disabled in AD. |
 | `No AD match for user@...` | The Entra user has no on-prem SID or immutableId, and its employeeId/UPN doesn't match an AD user. Set `employeeId` or align the UPNs. |
 | `Access is denied` on `Disable-ADAccount` | Missing OU delegation (step 5), or the account is protected by AdminSDHolder |
 | `Refusing to disable N accounts` | Safety limit reached. Check the Entra audit log for a bulk change. If it's expected, run once by hand with a higher `-MaxDisablesPerRun`. |
@@ -356,9 +350,8 @@ Then repeat step 7c with the test user and confirm the AD account is disabled wi
 ```powershell
 Unregister-ScheduledTask -TaskName EntraAdDisableSync -Confirm:$false
 Remove-Item "$env:ProgramFiles\EntraAdDisableSync", "$env:ProgramData\EntraAdDisableSync" -Recurse -Force
-Remove-ADServiceAccount -Identity svc-entrasync      # optional
 ```
-Also delete the `EntraAdDisableSync` app registration in Entra ID and remove its certificate from `LocalMachine\My`.
+Then remove the step 5 delegations and the batch-logon right from `azuresync`, and delete the `EntraAdDisableSync` app registration in Entra ID and remove its certificate from `LocalMachine\My`.
 
 ---
 

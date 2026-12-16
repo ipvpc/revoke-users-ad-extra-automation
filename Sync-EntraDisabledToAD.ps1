@@ -203,7 +203,7 @@ Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
 
 $script:ExcludeGroupDns = @(foreach ($g in $ExcludeGroup) { (Get-ADGroup -Identity $g @(Get-AdParams)).DistinguishedName })
 
-# Look in both CurrentUser and LocalMachine stores so a machine certificate works for a gMSA.
+# Look in both CurrentUser and LocalMachine stores so a machine certificate works for a service account.
 $cert = Get-ChildItem "Cert:\CurrentUser\My\$CertificateThumbprint", "Cert:\LocalMachine\My\$CertificateThumbprint" -ErrorAction SilentlyContinue |
     Select-Object -First 1
 if ($cert) {
