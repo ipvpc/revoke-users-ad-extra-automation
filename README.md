@@ -14,9 +14,9 @@ It runs every few minutes as a scheduled task on a domain-joined Windows server.
    - [Step 2 – Create the certificate](#step-2--create-the-certificate)
    - [Step 3 – Create the Entra app registration](#step-3--create-the-entra-app-registration)
    - [Step 3b – Find the SOAR's app ID](#step-3b--find-the-soars-app-id)
-   - [Step 4 – Prepare the azuresync service account](#step-4--prepare-the-azuresync-service-account)
+   - [Step 4 – Create the svc-EntraADDisable service account](#step-4--create-the-svc-entraaddisable-service-account)
    - [Step 5 – Delegate AD permissions](#step-5--delegate-ad-permissions)
-   - [Step 5b – (Optional) Allow azuresync to start a delta sync](#step-5b--optional-allow-azuresync-to-start-a-delta-sync)
+   - [Step 5b – (Optional) Allow svc-EntraADDisable to start a delta sync](#step-5b--optional-allow-svc-entraaddisable-to-start-a-delta-sync)
    - [Step 6 – Copy the scripts and grant folder/key access](#step-6--copy-the-scripts-and-grant-folderkey-access)
 4. [Running it](#running-it)
    - [Step 7 – Manual test run](#step-7--manual-test-run)
@@ -67,7 +67,7 @@ With **one-way AD → Entra sync** (Entra Connect), AD is the source of authorit
 |---|---|
 | Domain-joined Windows Server 2016 or later | This is where the task runs. It needs to reach a domain controller. |
 | Domain Admin, or rights to delegate OU permissions | Steps 4–5 |
-| The password of the existing `azuresync` domain account | Steps 4 and 8 |
+| The password you set for `svc-EntraADDisable` | Steps 4 and 8 |
 | Entra role: **Application Administrator** or **Cloud Application Administrator**, plus **Privileged Role Administrator** or **Global Administrator** for admin consent | Step 3 |
 | Outbound HTTPS from the server to `login.microsoftonline.com` and `graph.microsoft.com` | Allow these through your proxy/firewall |
 | A test user that exists in both Entra ID and AD | Step 7 |
@@ -80,7 +80,7 @@ In the examples below, replace these values with your own:
 |---|---|
 | `CONTOSO` / `contoso.com` | your AD domain |
 | `SYNCSRV01` | the server that runs the task |
-| `azuresync` | existing domain service account that runs the task |
+| `svc-EntraADDisable` | dedicated domain service account that runs the task (created in step 4) |
 | `OU=Staff,DC=contoso,DC=com` | OU(s) containing the users to manage |
 | `<TenantId>` / `<ClientId>` / `<Thumbprint>` | values you collect in steps 2–3 |
 | `<SoarAppId>` | the SOAR app registration's Application (client) ID (step 3b) |
@@ -111,7 +111,7 @@ Import-Module ActiveDirectory, Microsoft.Graph.Authentication   # should return 
 ```
 
 ### Step 2 – Create the certificate
-The script signs in to Graph with a certificate instead of a password. Create the certificate in the **machine** store so `azuresync` can use it:
+The script signs in to Graph with a certificate instead of a password. Create the certificate in the **machine** store so `svc-EntraADDisable` can use it:
 
 ```powershell
 $cert = New-SelfSignedCertificate -Subject 'CN=EntraAdDisableSync' `
@@ -159,28 +159,39 @@ Get-MgAuditLogDirectoryAudit -Filter "activityDisplayName eq 'Disable account' a
 
 You can pass more than one app to `-InitiatorApp`, using IDs or display names. IDs are safer because display names can be changed.
 
-### Step 4 – Prepare the azuresync service account
-The task runs as the existing domain account `CONTOSO\azuresync`.
+### Step 4 – Create the svc-EntraADDisable service account
+The task runs as a dedicated domain account, `CONTOSO\svc-EntraADDisable`, used for nothing else. Run this as a Domain Admin, or as someone allowed to create users in the target OU:
 
-1. **Check its group memberships.** It should be a plain domain user, **not** a member of Domain Admins or other privileged groups. Step 5 grants exactly the rights it needs.
-   ```powershell
-   Get-ADPrincipalGroupMembership azuresync | Select-Object Name
-   ```
-2. **Give it the Log on as a batch job right** on SYNCSRV01:
-   `secpol.msc` → **Local Policies → User Rights Assignment → Log on as a batch job** → add `CONTOSO\azuresync`.
-   If this right is set by Group Policy, add the account there instead.
-3. **Decide how you'll handle its password.** Windows stores the password with the scheduled task. If the password changes or expires, the task stops running (result `0x8007052E` / *logon failure*). Pick one:
-   - Exclude the account from password expiry with a fine-grained password policy, and rotate it on a schedule. **After each rotation, re-run step 8.**
-   - Or set **Password never expires** (`Set-ADUser azuresync -PasswordNeverExpires $true`) if your policy allows it.
+```powershell
+Add-Type -AssemblyName System.Web
+$pw = [System.Web.Security.Membership]::GeneratePassword(32, 6)
+New-ADUser -Name 'svc-EntraADDisable' -SamAccountName 'svc-EntraADDisable' `
+  -UserPrincipalName 'svc-EntraADDisable@contoso.com' `
+  -Path 'OU=Service Accounts,DC=contoso,DC=com' `
+  -Description 'Disables AD users after Google SecOps Entra response - task EntraAdDisableSync on SYNCSRV01' `
+  -AccountPassword (ConvertTo-SecureString $pw -AsPlainText -Force) `
+  -Enabled $true -PasswordNeverExpires $true -CannotChangePassword $true `
+  -LogonWorkstations 'SYNCSRV01' -KerberosEncryptionType AES128,AES256
+$pw   # save this in your password vault now; you need it in step 8
+```
 
-> **If `azuresync` is also the Entra Connect AD DS connector account** (check in Synchronization Service Manager → Connectors → your AD connector → Properties → Connect to Active Directory Forest), changing its password also requires updating it in Entra Connect. It also probably has broader AD rights than this task needs. A separate account for this task is cleaner, but reusing it works.
+- Put it in an OU that Entra Connect **doesn't** sync, so the account never appears in Entra ID.
+- Don't add it to any group. Step 5 grants exactly the rights it needs.
+- `-LogonWorkstations` limits where the account can log on. If you move the task to another server, update it: `Set-ADUser svc-EntraADDisable -LogonWorkstations 'NEWSERVER'`.
+- `-PasswordNeverExpires` stops the task from breaking when the password expires. If your policy requires rotation, use a fine-grained password policy instead, and **re-run step 8 after each rotation**. Windows stores the password with the task; a wrong or expired password stops the task with `0x8007052E` (*logon failure*).
+
+**Logon rights on SYNCSRV01:** in `secpol.msc` (or a GPO that applies to the server), go to **Local Policies → User Rights Assignment** and:
+- add `CONTOSO\svc-EntraADDisable` to **Log on as a batch job**;
+- add it to **Deny log on locally** and **Deny log on through Remote Desktop Services**.
+
+If these rights are set by Group Policy, change them there instead.
 
 ### Step 5 – Delegate AD permissions
-Grant `azuresync` only the rights it needs, on each OU you want it to manage. Run this as a Domain Admin:
+Grant `svc-EntraADDisable` only the rights it needs, on each OU you want it to manage. Run this as a Domain Admin:
 
 ```powershell
 $ou   = 'OU=Staff,DC=contoso,DC=com'
-$acct = 'CONTOSO\azuresync'
+$acct = 'CONTOSO\svc-EntraADDisable'
 
 dsacls $ou /I:S /G "${acct}:RP;;user"                     # read user objects (normally already granted by Authenticated Users)
 dsacls $ou /I:S /G "${acct}:WP;userAccountControl;user"   # disable account
@@ -188,14 +199,14 @@ dsacls $ou /I:S /G "${acct}:CA;Reset Password;user"       # only if using -Reset
 dsacls $ou /I:S /G "${acct}:WP;description;user"          # only if using -StampDescription
 ```
 
-> **Admin accounts:** members of protected groups (Domain Admins and similar) get their permissions reset by AdminSDHolder, so `azuresync` **can't** disable them. This is intentional. Handle those accounts manually.
+> **Admin accounts:** members of protected groups (Domain Admins and similar) get their permissions reset by AdminSDHolder, so `svc-EntraADDisable` **can't** disable them. This is intentional. Handle those accounts manually.
 
-### Step 5b – (Optional) Allow azuresync to start a delta sync
+### Step 5b – (Optional) Allow svc-EntraADDisable to start a delta sync
 Do this only if you plan to use `-TriggerDeltaSync`. Without it, Entra picks up the AD disable on the next scheduled sync (30 min by default). On **AADCONNECT01**:
 
 ```powershell
-Add-LocalGroupMember -Group ADSyncOperators -Member 'CONTOSO\azuresync'
-Add-LocalGroupMember -Group 'Remote Management Users' -Member 'CONTOSO\azuresync'   # only if the task runs on a different server
+Add-LocalGroupMember -Group ADSyncOperators -Member 'CONTOSO\svc-EntraADDisable'
+Add-LocalGroupMember -Group 'Remote Management Users' -Member 'CONTOSO\svc-EntraADDisable'   # only if the task runs on a different server
 ```
 Then pass `-TriggerDeltaSync -SyncServer AADCONNECT01`. If the task runs on the Entra Connect server itself, leave out `-SyncServer`.
 
@@ -208,25 +219,25 @@ New-Item $dest -ItemType Directory -Force | Out-Null
 Copy-Item .\Sync-EntraDisabledToAD.ps1, .\Install-ScheduledTask.ps1 $dest
 Get-ChildItem $dest | Unblock-File
 
-# State/log folder: azuresync needs Modify access
+# State/log folder: svc-EntraADDisable needs Modify access
 $data = "$env:ProgramData\EntraAdDisableSync"
 New-Item $data -ItemType Directory -Force | Out-Null
-icacls $data /grant 'CONTOSO\azuresync:(OI)(CI)M'
+icacls $data /grant 'CONTOSO\svc-EntraADDisable:(OI)(CI)M'
 
-# Let azuresync read the certificate private key
+# Let svc-EntraADDisable read the certificate private key
 $cert = Get-Item "Cert:\LocalMachine\My\<Thumbprint>"
 $key  = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
-icacls "$env:ProgramData\Microsoft\Crypto\Keys\$($key.Key.UniqueName)" /grant 'CONTOSO\azuresync:R'
+icacls "$env:ProgramData\Microsoft\Crypto\Keys\$($key.Key.UniqueName)" /grant 'CONTOSO\svc-EntraADDisable:R'
 ```
 
-> GUI alternative for the key: `certlm.msc` → **Personal → Certificates** → right-click **EntraAdDisableSync** → **All Tasks → Manage Private Keys** → add `CONTOSO\azuresync` with **Read**.
+> GUI alternative for the key: `certlm.msc` → **Personal → Certificates** → right-click **EntraAdDisableSync** → **All Tasks → Manage Private Keys** → add `CONTOSO\svc-EntraADDisable` with **Read**.
 
 ---
 
 ## Running it
 
 ### Step 7 – Manual test run
-Run the test as **yourself** (elevated pwsh) and point it at a **test** state folder, so the real state folder stays clean for `azuresync`.
+Run the test as **yourself** (elevated pwsh) and point it at a **test** state folder, so the real state folder stays clean for `svc-EntraADDisable`.
 
 ```powershell
 cd "$env:ProgramFiles\EntraAdDisableSync"
@@ -264,12 +275,12 @@ Get-ADUser <testSamAccountName> -Properties Description | Select-Object Enabled,
 Once this works, re-enable the test user in AD, then delete `C:\Temp\EntraAdDisableSync-test`.
 
 ### Step 8 – Schedule it
-Register the task to run every 5 minutes as `azuresync`. You'll be prompted for its password:
+Register the task to run every 5 minutes as `svc-EntraADDisable`. You'll be prompted for its password:
 
 ```powershell
 cd "$env:ProgramFiles\EntraAdDisableSync"
 .\Install-ScheduledTask.ps1 `
-    -ServiceAccount 'CONTOSO\azuresync' `
+    -ServiceAccount 'CONTOSO\svc-EntraADDisable' `
     -TenantId '<TenantId>' -ClientId '<ClientId>' -CertificateThumbprint '<Thumbprint>' `
     -IntervalMinutes 5 `
     -ExtraArguments "-InitiatorApp '<SoarAppId>' -ResetPassword -StampDescription -IncludeSearchBase 'OU=Staff,DC=contoso,DC=com' -ExcludeGroup 'NoAutoDisable' -TriggerDeltaSync -SyncServer AADCONNECT01"
@@ -277,8 +288,8 @@ cd "$env:ProgramFiles\EntraAdDisableSync"
 
 - Leave out `-ResetPassword`, `-StampDescription` or `-TriggerDeltaSync -SyncServer ...` if you don't want them.
 - `-ExcludeGroup` must name an existing AD group. Create one, for example `NoAutoDisable`, and add break-glass or service accounts to it.
-- **Re-run this command whenever the `azuresync` password changes.**
-- The task's first run as `azuresync` creates the production baseline. The task disables accounts starting from the second run.
+- **Re-run this command whenever the `svc-EntraADDisable` password changes.**
+- The task's first run as `svc-EntraADDisable` creates the production baseline. The task disables accounts starting from the second run.
 
 ### Step 9 – Verify it is working
 ```powershell
@@ -332,12 +343,12 @@ Then repeat step 7c with the test user and confirm the AD account is disabled wi
 
 | Symptom | Fix |
 |---|---|
-| `LastTaskResult` is `0x1` with no log file | `azuresync` can't write to `%ProgramData%\EntraAdDisableSync` (step 6), or lacks **Log on as a batch job** (step 4) |
-| Task won't start: *"The user name or password is incorrect"* / `0x8007052E` | The `azuresync` password changed or expired, or the account is locked. Re-run step 8 with the current password. |
-| `AADSTS700027` / `AADSTS700016` / certificate errors | Wrong thumbprint or client ID, the `.cer` wasn't uploaded to the app, or `azuresync` can't read the private key (step 6) |
+| `LastTaskResult` is `0x1` with no log file | `svc-EntraADDisable` can't write to `%ProgramData%\EntraAdDisableSync` (step 6), or lacks **Log on as a batch job** (step 4) |
+| Task won't start: *"The user name or password is incorrect"* / `0x8007052E` | The `svc-EntraADDisable` password changed or expired, or the account is locked. Re-run step 8 with the current password. |
+| `AADSTS700027` / `AADSTS700016` / certificate errors | Wrong thumbprint or client ID, the `.cer` wasn't uploaded to the app, or `svc-EntraADDisable` can't read the private key (step 6) |
 | `Authorization_RequestDenied` / `403` from Graph | `User.Read.All` or `AuditLog.Read.All` is missing, or it's a **delegated** permission instead of **application**, or admin consent wasn't granted (step 3). Reading audit logs also needs an Entra ID P1/P2 license in the tenant. |
 | `0 disable attempt(s)` even though the SOAR acted | `-InitiatorApp` doesn't match the event's **Initiated by → App ID** (step 3b), or the SOAR uses a different activity. Add it with `-TriggerActivity`. |
-| `Delta sync trigger failed` | `azuresync` isn't in `ADSyncOperators` or can't use PowerShell remoting on the sync server (step 5b). The account is still disabled in AD. |
+| `Delta sync trigger failed` | `svc-EntraADDisable` isn't in `ADSyncOperators` or can't use PowerShell remoting on the sync server (step 5b). The account is still disabled in AD. |
 | `No AD match for user@...` | The Entra user has no on-prem SID or immutableId, and its employeeId/UPN doesn't match an AD user. Set `employeeId` or align the UPNs. |
 | `Access is denied` on `Disable-ADAccount` | Missing OU delegation (step 5), or the account is protected by AdminSDHolder |
 | `Refusing to disable N accounts` | Safety limit reached. Check the Entra audit log for a bulk change. If it's expected, run once by hand with a higher `-MaxDisablesPerRun`. |
@@ -351,7 +362,7 @@ Then repeat step 7c with the test user and confirm the AD account is disabled wi
 Unregister-ScheduledTask -TaskName EntraAdDisableSync -Confirm:$false
 Remove-Item "$env:ProgramFiles\EntraAdDisableSync", "$env:ProgramData\EntraAdDisableSync" -Recurse -Force
 ```
-Then remove the step 5 delegations and the batch-logon right from `azuresync`, and delete the `EntraAdDisableSync` app registration in Entra ID and remove its certificate from `LocalMachine\My`.
+Then remove the step 5 delegations and the batch-logon right from `svc-EntraADDisable`, and delete the `EntraAdDisableSync` app registration in Entra ID and remove its certificate from `LocalMachine\My`.
 
 ---
 
