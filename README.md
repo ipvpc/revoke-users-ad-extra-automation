@@ -1,6 +1,6 @@
 # Entra ID → on-prem AD disable sync
 
-When a security tool (for example Optiv's Google SecOps SOAR auto-response) disables, or tries to disable, a Microsoft Entra ID user, this automation disables the matching on-premises Active Directory account. It can also reset that account's password twice, following Microsoft's [revoke access in a hybrid environment](https://learn.microsoft.com/entra/identity/users/users-revoke-access#revoke-access-for-a-user-in-the-hybrid-environment) guidance, and start an Entra Connect delta sync so Entra shows the user as disabled within minutes.
+When a security tool (for example Optiv's Google SecOps SOAR auto-response) disables, or tries to disable, a Microsoft Entra ID user, this automation disables the matching on-premises Active Directory account. It can also reset that account's password twice, following Microsoft's [revoke access in a hybrid environment](https://learn.microsoft.com/entra/identity/users/users-revoke-access#revoke-access-for-a-user-in-the-hybrid-environment) guidance. Entra Connect then syncs the disable to Entra ID on its next scheduled cycle (30 min by default).
 
 It runs every few minutes as a scheduled task on a domain-joined Windows server.
 
@@ -16,7 +16,6 @@ It runs every few minutes as a scheduled task on a domain-joined Windows server.
    - [Step 3b – Find the SOAR's app ID](#step-3b--find-the-soars-app-id)
    - [Step 4 – Create the svc-EntraADDisable service account](#step-4--create-the-svc-entraaddisable-service-account)
    - [Step 5 – Delegate AD permissions](#step-5--delegate-ad-permissions)
-   - [Step 5b – (Optional) Allow svc-EntraADDisable to start a delta sync](#step-5b--optional-allow-svc-entraaddisable-to-start-a-delta-sync)
    - [Step 6 – Copy the scripts and grant folder/key access](#step-6--copy-the-scripts-and-grant-folderkey-access)
 4. [Running it](#running-it)
    - [Step 7 – Manual test run](#step-7--manual-test-run)
@@ -53,7 +52,6 @@ With **one-way AD → Entra sync** (Entra Connect), AD is the source of authorit
 4. Runs `Disable-ADAccount`. Optional extras:
    - `-ResetPassword` resets the password twice to random values.
    - `-StampDescription` writes an audit note to the account's description.
-   - `-TriggerDeltaSync` runs `Start-ADSyncSyncCycle -PolicyType Delta` on the Entra Connect server.
 5. The state file only moves forward when every account succeeded, so failed accounts are retried on the next run.
 6. If one run would disable more than `-MaxDisablesPerRun` accounts (default 25), it stops without changing anything.
 
@@ -72,7 +70,6 @@ With **one-way AD → Entra sync** (Entra Connect), AD is the source of authorit
 | Outbound HTTPS from the server to `login.microsoftonline.com` and `graph.microsoft.com` | Allow these through your proxy/firewall |
 | A test user that exists in both Entra ID and AD | Step 7 |
 | The SOAR's app registration (client) ID, or Optiv's help running a test | Steps 3b and 7 |
-| *(optional, for `-TriggerDeltaSync`)* Admin access to the Entra Connect server | Step 5b |
 
 In the examples below, replace these values with your own:
 
@@ -84,7 +81,6 @@ In the examples below, replace these values with your own:
 | `OU=Staff,DC=contoso,DC=com` | OU(s) containing the users to manage |
 | `<TenantId>` / `<ClientId>` / `<Thumbprint>` | values you collect in steps 2–3 |
 | `<SoarAppId>` | the SOAR app registration's Application (client) ID (step 3b) |
-| `AADCONNECT01` | your Entra Connect server |
 
 ---
 
@@ -201,15 +197,6 @@ dsacls $ou /I:S /G "${acct}:WP;description;user"          # only if using -Stamp
 
 > **Admin accounts:** members of protected groups (Domain Admins and similar) get their permissions reset by AdminSDHolder, so `svc-EntraADDisable` **can't** disable them. This is intentional. Handle those accounts manually.
 
-### Step 5b – (Optional) Allow svc-EntraADDisable to start a delta sync
-Do this only if you plan to use `-TriggerDeltaSync`. Without it, Entra picks up the AD disable on the next scheduled sync (30 min by default). On **AADCONNECT01**:
-
-```powershell
-Add-LocalGroupMember -Group ADSyncOperators -Member 'CONTOSO\svc-EntraADDisable'
-Add-LocalGroupMember -Group 'Remote Management Users' -Member 'CONTOSO\svc-EntraADDisable'   # only if the task runs on a different server
-```
-Then pass `-TriggerDeltaSync -SyncServer AADCONNECT01`. If the task runs on the Entra Connect server itself, leave out `-SyncServer`.
-
 ### Step 6 – Copy the scripts and grant folder/key access
 On SYNCSRV01, from the folder that contains this repo:
 
@@ -283,10 +270,11 @@ cd "$env:ProgramFiles\EntraAdDisableSync"
     -ServiceAccount 'CONTOSO\svc-EntraADDisable' `
     -TenantId '<TenantId>' -ClientId '<ClientId>' -CertificateThumbprint '<Thumbprint>' `
     -IntervalMinutes 5 `
-    -ExtraArguments "-InitiatorApp '<SoarAppId>' -ResetPassword -StampDescription -IncludeSearchBase 'OU=Staff,DC=contoso,DC=com' -ExcludeGroup 'NoAutoDisable' -TriggerDeltaSync -SyncServer AADCONNECT01"
+    -ExtraArguments "-InitiatorApp '<SoarAppId>' -ResetPassword -StampDescription -IncludeSearchBase 'OU=Staff,DC=contoso,DC=com' -ExcludeGroup 'NoAutoDisable'"
 ```
 
-- Leave out `-ResetPassword`, `-StampDescription` or `-TriggerDeltaSync -SyncServer ...` if you don't want them.
+- Leave out `-ResetPassword` or `-StampDescription` if you don't want them.
+- This setup doesn't use `-TriggerDeltaSync`, so the account needs no access to the Entra Connect server. Entra shows the user as disabled after the next scheduled sync.
 - `-ExcludeGroup` must name an existing AD group. Create one, for example `NoAutoDisable`, and add break-glass or service accounts to it.
 - **Re-run this command whenever the `svc-EntraADDisable` password changes.**
 - The task's first run as `svc-EntraADDisable` creates the production baseline. The task disables accounts starting from the second run.
@@ -314,7 +302,7 @@ Then repeat step 7c with the test user and confirm the AD account is disabled wi
 | `-TriggerActivity` | `Disable account`, `Update user` | Audit activities that count as a disable attempt |
 | `-InitialLookbackMinutes` | 0 | AuditLog first run: also process events from this many minutes back |
 | `-OverlapMinutes` | 30 | AuditLog: window re-read on each run to catch late audit events |
-| `-TriggerDeltaSync` | off | Run an Entra Connect delta sync after disabling accounts |
+| `-TriggerDeltaSync` | off | Run an Entra Connect delta sync after disabling accounts (not used in this setup; needs extra rights on the sync server) |
 | `-SyncServer` | *(local)* | Entra Connect server to run the delta sync on |
 | `-StatePath` | `%ProgramData%\EntraAdDisableSync\auditState.json` (AuditLog) or `deltaLink.txt` (Delta) | State file |
 | `-LogPath` | `%ProgramData%\EntraAdDisableSync\logs` | Daily log files (`yyyyMMdd.log`) |
@@ -331,7 +319,7 @@ Then repeat step 7c with the test user and confirm the AD account is disabled wi
 
 ## Operations
 - **Logs:** `%ProgramData%\EntraAdDisableSync\logs\yyyyMMdd.log`. Lines tagged `[ACTION]` are changes the script made.
-- **Detection delay:** up to the task interval (5 min) plus the audit log delay (usually a few minutes, but Microsoft doesn't guarantee it). With `-TriggerDeltaSync`, Entra shows the disable within a couple of minutes after that.
+- **Detection delay:** up to the task interval (5 min) plus the audit log delay (usually a few minutes, but Microsoft doesn't guarantee it). Entra then shows the user as disabled after the next Entra Connect sync (30 min by default). The AD disable takes effect on-prem immediately.
 - **Re-baseline / skip old events:** delete the state file. The next run starts from now.
 - **Re-enabling:** a SOAR "enable" action, or re-enabling a user in Entra ID, does **not** re-enable them in AD. Re-enable AD accounts manually after the incident is closed.
 - **Certificate renewal:** before the certificate expires, create a new one (step 2), upload it to the app (step 3.3), grant key access (step 6), and re-run step 8 with the new thumbprint.
@@ -348,7 +336,6 @@ Then repeat step 7c with the test user and confirm the AD account is disabled wi
 | `AADSTS700027` / `AADSTS700016` / certificate errors | Wrong thumbprint or client ID, the `.cer` wasn't uploaded to the app, or `svc-EntraADDisable` can't read the private key (step 6) |
 | `Authorization_RequestDenied` / `403` from Graph | `User.Read.All` or `AuditLog.Read.All` is missing, or it's a **delegated** permission instead of **application**, or admin consent wasn't granted (step 3). Reading audit logs also needs an Entra ID P1/P2 license in the tenant. |
 | `0 disable attempt(s)` even though the SOAR acted | `-InitiatorApp` doesn't match the event's **Initiated by → App ID** (step 3b), or the SOAR uses a different activity. Add it with `-TriggerActivity`. |
-| `Delta sync trigger failed` | `svc-EntraADDisable` isn't in `ADSyncOperators` or can't use PowerShell remoting on the sync server (step 5b). The account is still disabled in AD. |
 | `No AD match for user@...` | The Entra user has no on-prem SID or immutableId, and its employeeId/UPN doesn't match an AD user. Set `employeeId` or align the UPNs. |
 | `Access is denied` on `Disable-ADAccount` | Missing OU delegation (step 5), or the account is protected by AdminSDHolder |
 | `Refusing to disable N accounts` | Safety limit reached. Check the Entra audit log for a bulk change. If it's expected, run once by hand with a higher `-MaxDisablesPerRun`. |
