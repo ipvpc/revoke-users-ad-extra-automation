@@ -1,14 +1,14 @@
 <#
 .SYNOPSIS
     Registers Sync-EntraDisabledToAD.ps1 as a scheduled task that runs every N minutes
-    under a domain service account (e.g. CONTOSO\svc-EntraADDisable).
+    under a domain service account (e.g. CLI\svc-EntraADDisable).
 .DESCRIPTION
     You are prompted for the service account password unless -Credential is given.
     Windows stores it with the task. Re-run this script whenever the account's
     password changes, or the task will fail to start.
     A gMSA (name ending in '$') is also supported and needs no password.
 .EXAMPLE
-    .\Install-ScheduledTask.ps1 -ServiceAccount 'CONTOSO\svc-EntraADDisable' -TenantId <tid> -ClientId <appid> `
+    .\Install-ScheduledTask.ps1 -ServiceAccount 'CLI\svc-EntraADDisable' -TenantId <tid> -ClientId <appid> `
         -CertificateThumbprint <thumb> -IntervalMinutes 5 -ExtraArguments "-InitiatorApp '<SoarAppId>' -ResetPassword"
 #>
 param(

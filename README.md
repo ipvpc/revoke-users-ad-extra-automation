@@ -75,10 +75,10 @@ In the examples below, replace these values with your own:
 
 | Placeholder | Example |
 |---|---|
-| `CONTOSO` / `contoso.com` | your AD domain |
-| `SYNCSRV01` | the server that runs the task |
+| `CLI` / `cli.ad` | AD domain (NetBIOS / DNS). Confirm the NetBIOS name with `(Get-ADDomain).NetBIOSName` |
+| `TINJSCCM01` | the server that runs the task |
 | `svc-EntraADDisable` | dedicated domain service account that runs the task (created in step 4) |
-| `OU=Staff,DC=contoso,DC=com` | OU(s) containing the users to manage |
+| `OU=Staff,DC=cli,DC=ad` | **replace** with the OU(s) containing the users to manage |
 | `<TenantId>` / `<ClientId>` / `<Thumbprint>` | values you collect in steps 2–3 |
 | `<SoarAppId>` | the SOAR app registration's Application (client) ID (step 3b) |
 
@@ -87,7 +87,7 @@ In the examples below, replace these values with your own:
 ## Installation
 
 ### Step 1 – Prepare the server
-Run these in an **elevated** PowerShell window on `SYNCSRV01`:
+Run these in an **elevated** PowerShell window on `TINJSCCM01`:
 
 ```powershell
 # PowerShell 7
@@ -156,28 +156,28 @@ Get-MgAuditLogDirectoryAudit -Filter "activityDisplayName eq 'Disable account' a
 You can pass more than one app to `-InitiatorApp`, using IDs or display names. IDs are safer because display names can be changed.
 
 ### Step 4 – Create the svc-EntraADDisable service account
-The task runs as a dedicated domain account, `CONTOSO\svc-EntraADDisable`, used for nothing else. Run this as a Domain Admin, or as someone allowed to create users in the target OU:
+The task runs as a dedicated domain account, `CLI\svc-EntraADDisable`, used for nothing else. Run this as a Domain Admin, or as someone allowed to create users in the target OU:
 
 ```powershell
 Add-Type -AssemblyName System.Web
 $pw = [System.Web.Security.Membership]::GeneratePassword(32, 6)
 New-ADUser -Name 'svc-EntraADDisable' -SamAccountName 'svc-EntraADDisable' `
-  -UserPrincipalName 'svc-EntraADDisable@contoso.com' `
-  -Path 'OU=Service Accounts,DC=contoso,DC=com' `
-  -Description 'Disables AD users after Google SecOps Entra response - task EntraAdDisableSync on SYNCSRV01' `
+  -UserPrincipalName 'svc-EntraADDisable@tracintermodal.com' `
+  -Path 'OU=ServiceAccounts,OU=Users,OU=TRAC,DC=cli,DC=ad' `
+  -Description 'Disables AD users after Google SecOps Entra response - task EntraAdDisableSync on tinjsccm01.cli.ad' `
   -AccountPassword (ConvertTo-SecureString $pw -AsPlainText -Force) `
   -Enabled $true -PasswordNeverExpires $true -CannotChangePassword $true `
-  -LogonWorkstations 'SYNCSRV01' -KerberosEncryptionType AES128,AES256
+  -LogonWorkstations 'TINJSCCM01' -KerberosEncryptionType AES128,AES256
 $pw   # save this in your password vault now; you need it in step 8
 ```
 
 - Put it in an OU that Entra Connect **doesn't** sync, so the account never appears in Entra ID.
 - Don't add it to any group. Step 5 grants exactly the rights it needs.
-- `-LogonWorkstations` limits where the account can log on. If you move the task to another server, update it: `Set-ADUser svc-EntraADDisable -LogonWorkstations 'NEWSERVER'`.
+- `-LogonWorkstations` limits where the account can log on. Use the server's NetBIOS name (`TINJSCCM01`), not its FQDN; Windows checks the NetBIOS name, so an FQDN would block the task from logging on. If you move the task to another server, update it: `Set-ADUser svc-EntraADDisable -LogonWorkstations 'NEWSERVER'`.
 - `-PasswordNeverExpires` stops the task from breaking when the password expires. If your policy requires rotation, use a fine-grained password policy instead, and **re-run step 8 after each rotation**. Windows stores the password with the task; a wrong or expired password stops the task with `0x8007052E` (*logon failure*).
 
-**Logon rights on SYNCSRV01:** in `secpol.msc` (or a GPO that applies to the server), go to **Local Policies → User Rights Assignment** and:
-- add `CONTOSO\svc-EntraADDisable` to **Log on as a batch job**;
+**Logon rights on TINJSCCM01:** in `secpol.msc` (or a GPO that applies to the server), go to **Local Policies → User Rights Assignment** and:
+- add `CLI\svc-EntraADDisable` to **Log on as a batch job**;
 - add it to **Deny log on locally** and **Deny log on through Remote Desktop Services**.
 
 If these rights are set by Group Policy, change them there instead.
@@ -186,8 +186,8 @@ If these rights are set by Group Policy, change them there instead.
 Grant `svc-EntraADDisable` only the rights it needs, on each OU you want it to manage. Run this as a Domain Admin:
 
 ```powershell
-$ou   = 'OU=Staff,DC=contoso,DC=com'
-$acct = 'CONTOSO\svc-EntraADDisable'
+$ou   = 'OU=Staff,DC=cli,DC=ad'
+$acct = 'CLI\svc-EntraADDisable'
 
 dsacls $ou /I:S /G "${acct}:RP;;user"                     # read user objects (normally already granted by Authenticated Users)
 dsacls $ou /I:S /G "${acct}:WP;userAccountControl;user"   # disable account
@@ -198,7 +198,7 @@ dsacls $ou /I:S /G "${acct}:WP;description;user"          # only if using -Stamp
 > **Admin accounts:** members of protected groups (Domain Admins and similar) get their permissions reset by AdminSDHolder, so `svc-EntraADDisable` **can't** disable them. This is intentional. Handle those accounts manually.
 
 ### Step 6 – Copy the scripts and grant folder/key access
-On SYNCSRV01, from the folder that contains this repo:
+On TINJSCCM01, from the folder that contains this repo:
 
 ```powershell
 $dest = "$env:ProgramFiles\EntraAdDisableSync"
@@ -209,15 +209,15 @@ Get-ChildItem $dest | Unblock-File
 # State/log folder: svc-EntraADDisable needs Modify access
 $data = "$env:ProgramData\EntraAdDisableSync"
 New-Item $data -ItemType Directory -Force | Out-Null
-icacls $data /grant 'CONTOSO\svc-EntraADDisable:(OI)(CI)M'
+icacls $data /grant 'CLI\svc-EntraADDisable:(OI)(CI)M'
 
 # Let svc-EntraADDisable read the certificate private key
 $cert = Get-Item "Cert:\LocalMachine\My\<Thumbprint>"
 $key  = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
-icacls "$env:ProgramData\Microsoft\Crypto\Keys\$($key.Key.UniqueName)" /grant 'CONTOSO\svc-EntraADDisable:R'
+icacls "$env:ProgramData\Microsoft\Crypto\Keys\$($key.Key.UniqueName)" /grant 'CLI\svc-EntraADDisable:R'
 ```
 
-> GUI alternative for the key: `certlm.msc` → **Personal → Certificates** → right-click **EntraAdDisableSync** → **All Tasks → Manage Private Keys** → add `CONTOSO\svc-EntraADDisable` with **Read**.
+> GUI alternative for the key: `certlm.msc` → **Personal → Certificates** → right-click **EntraAdDisableSync** → **All Tasks → Manage Private Keys** → add `CLI\svc-EntraADDisable` with **Read**.
 
 ---
 
@@ -235,7 +235,7 @@ $p = @{
     InitiatorApp          = '<SoarAppId>'
     StatePath             = 'C:\Temp\EntraAdDisableSync-test\auditState.json'
     LogPath               = 'C:\Temp\EntraAdDisableSync-test\logs'
-    IncludeSearchBase     = 'OU=Staff,DC=contoso,DC=com'
+    IncludeSearchBase     = 'OU=Staff,DC=cli,DC=ad'
 }
 
 # a) Look back over the last 7 days in dry-run mode. This shows what the script would have done for recent SOAR actions, without changing anything.
@@ -252,7 +252,7 @@ Remove-Item C:\Temp\EntraAdDisableSync-test -Recurse -Force
 # c) Ask Optiv to run the SOAR "disable account" action on your TEST user.
 #    Wait about 5 minutes for the audit event to appear, then run for real:
 .\Sync-EntraDisabledToAD.ps1 @p -ResetPassword -StampDescription
-#    Expected: Trigger: 'Disable account' (failure) on test@contoso.com ...
+#    Expected: Trigger: 'Disable account' (failure) on test@tracintermodal.com ...
 #              [ACTION] Disabled AD account test ...
 
 # d) Confirm in AD
@@ -267,10 +267,10 @@ Register the task to run every 5 minutes as `svc-EntraADDisable`. You'll be prom
 ```powershell
 cd "$env:ProgramFiles\EntraAdDisableSync"
 .\Install-ScheduledTask.ps1 `
-    -ServiceAccount 'CONTOSO\svc-EntraADDisable' `
+    -ServiceAccount 'CLI\svc-EntraADDisable' `
     -TenantId '<TenantId>' -ClientId '<ClientId>' -CertificateThumbprint '<Thumbprint>' `
     -IntervalMinutes 5 `
-    -ExtraArguments "-InitiatorApp '<SoarAppId>' -ResetPassword -StampDescription -IncludeSearchBase 'OU=Staff,DC=contoso,DC=com' -ExcludeGroup 'NoAutoDisable'"
+    -ExtraArguments "-InitiatorApp '<SoarAppId>' -ResetPassword -StampDescription -IncludeSearchBase 'OU=Staff,DC=cli,DC=ad' -ExcludeGroup 'NoAutoDisable'"
 ```
 
 - Leave out `-ResetPassword` or `-StampDescription` if you don't want them.
